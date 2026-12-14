@@ -7,7 +7,7 @@ Called by app.py — NOT meant to be run directly.
 """
 
 import os
-import uuid
+from contextlib import contextmanager
 import cv2
 import torch
 import numpy as np
@@ -21,6 +21,7 @@ import sys
 # Add src/ to path so model.py can be imported when called from project root
 sys.path.insert(0, os.path.dirname(__file__))
 from model import DeepfakeClassifier
+from config import IMAGE_SIZE, MAX_FRAMES, THRESHOLD
 
 # ─────────────────────────────────────────────
 # CONSTANTS
@@ -29,7 +30,7 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.webp'}
 VIDEO_EXTENSIONS  = {'.mp4', '.avi', '.mov', '.mkv', '.webm'}
 
 
-def get_transforms(image_size: int = 300) -> A.Compose:
+def get_transforms(image_size: int = IMAGE_SIZE) -> A.Compose:
     """Standard inference-time augmentation pipeline (no flipping/noise)."""
     return A.Compose([
         A.Resize(image_size, image_size),
@@ -40,15 +41,19 @@ def get_transforms(image_size: int = 300) -> A.Compose:
 
 def load_model_for_api(weights_path: str, device: torch.device) -> DeepfakeClassifier:
     """Load and return tf_efficientnetv2_s model with saved weights."""
-    model = DeepfakeClassifier(model_name='tf_efficientnetv2_s', pretrained=False, num_classes=1)
-    if os.path.exists(weights_path):
-        model.load_state_dict(torch.load(weights_path, map_location=device))
-        print(f"[API] Model weights loaded from: {weights_path}")
-    else:
-        print(f"[API] WARNING: Weights not found at {weights_path}. Using random weights.")
-    model.to(device)
-    model.eval()
-    return model
+    weights = torch.load(weights_path, map_location="cpu", weights_only=True)
+    model = DeepfakeClassifier(pretrained=False)
+    model.load_state_dict(weights)
+    return model.to(device).eval()
+
+
+def verdict(scores):
+    if not scores:
+        return dict(overall_label="INCONCLUSIVE", overall_fake_probability=None,
+                    reason="No clear faces detected. Try a brighter or closer view.")
+    score = float(np.mean(scores))
+    return dict(overall_label="FAKE" if score >= THRESHOLD else "REAL",
+                overall_fake_probability=score)
 
 
 # ─────────────────────────────────────────────
@@ -70,6 +75,8 @@ def predict_faces_in_frame(
     Returns a list of dicts:
         { face_id, bbox, fake_probability, label, detection_confidence }
     """
+    if min(frame_rgb.shape[:2]) < min_face_size:
+        return []
     pil_frame = Image.fromarray(frame_rgb)
     boxes, probs = mtcnn.detect(pil_frame)
 
@@ -79,7 +86,7 @@ def predict_faces_in_frame(
 
     h, w = frame_rgb.shape[:2]
 
-    for i, (box, conf) in enumerate(zip(boxes, probs)):
+    for box, conf in zip(boxes, probs):
         if conf is None or float(conf) < min_face_confidence:
             continue
 
@@ -100,10 +107,10 @@ def predict_faces_in_frame(
             fake_prob = torch.sigmoid(logit).item()
 
         results.append({
-            'face_id':              i,
+            'face_id':              len(results),
             'bbox':                 [x1, y1, x2, y2],
-            'fake_probability':     round(fake_prob, 4),
-            'label':                'FAKE' if fake_prob >= 0.5 else 'REAL',
+            'fake_probability':     fake_prob,
+            'label':                'FAKE' if fake_prob >= THRESHOLD else 'REAL',
             'detection_confidence': round(float(conf), 4),
         })
 
@@ -140,7 +147,7 @@ def _draw_faces(bgr_frame: np.ndarray, faces: list) -> np.ndarray:
         cv2.line(annotated, (x2, y2), (x2, y2 - tick), accent, 2)
 
         text_y = max(y1 - 10, 18)
-        text   = f"F{face['face_id']+1}: {label}  {prob*100:.1f}%"
+        text   = f"F{face['face_id']+1}: {label}  score {prob*100:.1f}%"
         # Shadow pass
         cv2.putText(annotated, text, (x1 + 1, text_y + 1),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 3)
@@ -150,8 +157,12 @@ def _draw_faces(bgr_frame: np.ndarray, faces: list) -> np.ndarray:
     return annotated
 
 
-def _encode_frame_b64(bgr_frame: np.ndarray, quality: int = 80) -> str:
+def _encode_frame_b64(bgr_frame: np.ndarray, quality: int = 85, limit: int = 1800) -> str:
     """JPEG-encode a BGR frame and return a base64 string."""
+    scale = limit / max(bgr_frame.shape[:2])
+    if scale < 1:
+        size = tuple(max(1, round(d * scale)) for d in bgr_frame.shape[1::-1])
+        bgr_frame = cv2.resize(bgr_frame, size, interpolation=cv2.INTER_AREA)
     _, buf = cv2.imencode('.jpg', bgr_frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
     return base64.b64encode(buf).decode('utf-8')
 
@@ -176,7 +187,7 @@ def analyze_image(
     """
     bgr = cv2.imread(image_path)
     if bgr is None:
-        return {'error': f'Cannot read image: {image_path}'}
+        return {'error': 'Cannot decode this image.'}
 
     rgb   = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     faces = predict_faces_in_frame(rgb, mtcnn, model, transform, device)
@@ -184,157 +195,69 @@ def analyze_image(
     annotated_bgr = _draw_faces(bgr, faces)
     frame_b64     = _encode_frame_b64(annotated_bgr)
 
-    if faces:
-        overall_prob = float(np.mean([f['fake_probability'] for f in faces]))
-    else:
-        # No face detected — run whole-image inference as fallback
-        aug = transform(image=rgb)
-        t   = aug['image'].unsqueeze(0).to(device)
-        with torch.no_grad():
-            overall_prob = torch.sigmoid(model(t)).item()
-
-    return {
-        'media_type':              'image',
-        'faces':                   faces,
-        'overall_fake_probability': round(overall_prob, 4),
-        'overall_label':           'FAKE' if overall_prob >= 0.5 else 'REAL',
-        'annotated_frame':         frame_b64,
-        'total_faces':             len(faces),
-    }
+    return dict(media_type="image", faces=faces, annotated_frame=frame_b64,
+                total_faces=len(faces), **verdict([f["fake_probability"] for f in faces]))
 
 
-# ─────────────────────────────────────────────
-# VIDEO ANALYSIS
-# ─────────────────────────────────────────────
-
-def analyze_video(
-    video_path: str,
-    model: DeepfakeClassifier,
-    device: torch.device,
-    mtcnn: MTCNN,
-    transform: A.Compose,
-    max_frames: int = 64,
-    max_keyframe_thumbnails: int = 8,
-    preview_dir: str = None
-) -> dict:
-    """
-    Temporally sample a video, detect faces per frame, return aggregated statistics.
-
-    max_frames controls accuracy vs speed:
-        16  → fast (~2s),    lower accuracy, suitable for previews
-        32  → balanced (~5s), good accuracy for short clips
-        64  → recommended (~10s), strong accuracy (our default)
-        128 → thorough (~20s), diminishing returns beyond this
-        256 → exhaustive, mostly useful for forensic-grade analysis
-
-    Returns JSON-serialisable dict with:
-        media_type, duration_seconds, total_frames, frames_analyzed,
-        overall_fake_probability, overall_label, face_summaries,
-        key_frames (list of base64 thumbnails), total_faces_detected,
-        preview_frames (list of base64 annotated frames for JS player)
-    """
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        return {'error': f'Cannot open video: {video_path}'}
-
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps          = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    duration     = total_frames / fps
-
-    frame_interval = max(1, total_frames // max_frames)
-
-    # face_id → list of per-frame probabilities
-    face_track: dict[int, list] = {}
-
-    key_frames     : list = []
-    preview_frames : list = []   # all annotated frames as base64 (for JS player)
-    all_probs      : list = []
-    frame_idx          = 0
-    frames_analyzed    = 0
-    thumb_interval     = max(1, max_frames // max_keyframe_thumbnails)
-
-    while cap.isOpened() and frames_analyzed < max_frames:
-        ret, bgr_frame = cap.read()
-        if not ret:
-            break
-
-        if frame_idx % frame_interval == 0:
-            rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
-            faces     = predict_faces_in_frame(rgb_frame, mtcnn, model, transform, device)
-
-            for face in faces:
-                fid = face['face_id']
-                face_track.setdefault(fid, []).append(face['fake_probability'])
-                all_probs.append(face['fake_probability'])
-
-            # Annotate frame with HUD bounding boxes
-            annotated = _draw_faces(bgr_frame, faces)
-
-            # Collect annotated frame for preview player (compressed)
-            preview_frames.append(_encode_frame_b64(annotated, quality=55))
-
-            # Save higher-quality thumbnail at intervals
-            if frames_analyzed % thumb_interval == 0:
-                key_frames.append({
-                    'frame_idx':  frame_idx,
-                    'timestamp':  round(frame_idx / fps, 1),
-                    'image':      _encode_frame_b64(annotated, quality=65),
-                    'face_count': len(faces),
-                })
-
-            frames_analyzed += 1
-
-        frame_idx += 1
-
-    cap.release()
-
-    # Per-face aggregate summaries
-    face_summaries = []
-    for fid, probs in face_track.items():
-        avg = float(np.mean(probs))
-        face_summaries.append({
-            'face_id':              fid,
-            'avg_fake_probability': round(avg, 4),
-            'label':                'FAKE' if avg >= 0.5 else 'REAL',
-            'frames_seen':          len(probs),
-        })
-
-    overall_mean   = float(np.mean(all_probs)) if all_probs else 0.5
-    overall_median = float(np.median(all_probs)) if all_probs else 0.5
-    overall_prob   = overall_mean
-
-    return {
-        'media_type':               'video',
-        'duration_seconds':         round(duration, 1),
-        'total_frames':             total_frames,
-        'frames_analyzed':          frames_analyzed,
-        'overall_fake_probability': round(overall_prob, 4),
-        'overall_median_probability': round(overall_median, 4),
-        'overall_label':            'FAKE' if overall_prob >= 0.5 else 'REAL',
-        'face_summaries':           face_summaries,
-        'key_frames':               key_frames[:max_keyframe_thumbnails],
-        'preview_frames':           preview_frames,
-        'total_faces_detected':     len(face_summaries),
-    }
+@contextmanager
+def video_capture(path):
+    cap = cv2.VideoCapture(path)
+    try:
+        yield cap
+    finally:
+        cap.release()
 
 
-# ─────────────────────────────────────────────
-# UNIFIED DISPATCHER
-# ─────────────────────────────────────────────
+def analyze_video(video_path, model, device, mtcnn, transform,
+                  max_frames=MAX_FRAMES, max_keyframe_thumbnails=8):
+    """Sample across the full duration. Detection indices are local to each frame."""
+    scores, frames, previews = [], [], []
+    with video_capture(video_path) as cap:
+        if not cap.isOpened():
+            return {"error": "Cannot decode this video."}
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = fps if np.isfinite(fps) and fps > 0 else None
+        count = min(total, max_frames) if total > 0 else max_frames
+        indices = np.linspace(0, total - 1, count, dtype=int) if total > 0 else range(count)
+        previous = -1
+        for index in indices:
+            index = int(index)
+            if index != previous + 1 and not cap.set(cv2.CAP_PROP_POS_FRAMES, index):
+                return {"error": "Cannot seek through this video. Try converting it to MP4."}
+            ok, frame = cap.read()
+            if not ok:
+                break
+            previous = index
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            faces = predict_faces_in_frame(rgb, mtcnn, model, transform, device)
+            frame_scores = [face["fake_probability"] for face in faces]
+            scores.extend(frame_scores)
+            frames.append(dict(frame_idx=index, timestamp=round(index / fps, 3) if fps else None,
+                               face_count=len(faces), faces=faces,
+                               mean_score=float(np.mean(frame_scores)) if frame_scores else None))
+            previews.append(_encode_frame_b64(_draw_faces(frame, faces), quality=72, limit=960))
+    if not frames:
+        return {"error": "Video contains no readable frames."}
+    keys = np.linspace(0, len(frames) - 1, min(len(frames), max_keyframe_thumbnails), dtype=int)
+    key_frames = [dict(sample=int(i), image=previews[i], **frames[i]) for i in keys]
+    scored = [i for i, sample in enumerate(frames) if sample["mean_score"] is not None]
+    peak = max(scored, key=lambda i: frames[i]["mean_score"], default=None)
+    coverage_warning = None
+    if scored and len(scored) * 4 < len(frames):
+        coverage_warning = ("Faces appeared in fewer than 1 in 4 sampled frames. "
+                            "This score reflects only those frames. Review a clearer clip.")
+    return dict(media_type="video", duration_seconds=round(total / fps, 2) if fps and total > 0 else None,
+                total_frames=max(total, 0), frames_analyzed=len(frames), frames=frames,
+                frames_with_faces=len(scored), peak_sample=peak, coverage_warning=coverage_warning,
+                total_faces_detected=len(scores), key_frames=key_frames, preview_frames=previews,
+                overall_median_probability=float(np.median(scores)) if scores else None, **verdict(scores))
 
-def analyze_file(
-    file_path: str,
-    model: DeepfakeClassifier,
-    device: torch.device,
-    mtcnn: MTCNN,
-    transform: A.Compose,
-    preview_dir: str = None
-) -> dict:
-    """Route file to image or video analyser based on extension."""
+
+def analyze_file(file_path, model, device, mtcnn, transform):
     ext = os.path.splitext(file_path)[1].lower()
     if ext in IMAGE_EXTENSIONS:
         return analyze_image(file_path, model, device, mtcnn, transform)
-    elif ext in VIDEO_EXTENSIONS:
-        return analyze_video(file_path, model, device, mtcnn, transform, preview_dir=preview_dir)
-    else:
-        return {'error': f'Unsupported file extension: {ext}'}
+    if ext in VIDEO_EXTENSIONS:
+        return analyze_video(file_path, model, device, mtcnn, transform)
+    return {"error": "Unsupported media format."}

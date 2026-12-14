@@ -1,12 +1,13 @@
 import torch
 import torch.nn as nn
 import timm
+from config import MODEL_NAME
 
 # ═══════════════════════════════════════════════════════════════
-# SUPPORTED MODELS — change MODEL_NAME in train.py to switch
+# SUPPORTED MODELS — change MODEL_NAME in config.py to switch
 # ═══════════════════════════════════════════════════════════════
 # Recommended timm model names for deepfake detection:
-#   'efficientnet_b4'       — 19M params, our default, best balance
+#   'efficientnet_b4'       — 19M params, best balance
 #   'efficientnet_b0'       — 5M params,  fastest, lower accuracy
 #   'efficientnet_b7'       — 66M params, highest accuracy, needs ≥12GB VRAM
 #   'tf_efficientnetv2_s'   — 22M params, EfficientNetV2, faster training
@@ -18,7 +19,7 @@ import timm
 # ═══════════════════════════════════════════════════════════════
 
 class DeepfakeClassifier(nn.Module):
-    def __init__(self, model_name='efficientnet_b4', pretrained=True, num_classes=1, dropout_rate=0.4):
+    def __init__(self, model_name=MODEL_NAME, pretrained=True, num_classes=1, dropout_rate=0.4):
         """
         Deepfake Classification Model using TIMM.
         
@@ -90,7 +91,7 @@ def test_model_output():
     # Helper to test output dimensions
     dummy_input = torch.randn(8, 3, 224, 224) # Batch size 8, 3 channels, 224x224 resolution
     
-    detector = DeepfakeClassifier('efficientnet_b4', pretrained=False)
+    detector = DeepfakeClassifier(pretrained=False)
     output = detector(dummy_input)
     
     total, trainable = detector.get_param_count()

@@ -1,47 +1,54 @@
 # DeepFake Sentinel
 
-DeepFake Sentinel is a local web app for checking images and videos for signs of face manipulation. Upload a file to see annotated faces, individual scores and an overall prediction. For videos, the browser also shows sampled frames and a preview with detection boxes.
-
-## How it works
-
-1. FastAPI accepts a file at `POST /api/analyze`. OpenCV reads the image or samples up to 64 video frames.
-2. MTCNN locates faces. A PyTorch EfficientNetV2-S classifier (`tf_efficientnetv2_s`) scores each detected face.
-3. The app averages the scores across detections and labels the result `FAKE` at 0.5 or above. The score estimates how closely the input resembles manipulated examples from training.
+DeepFake Sentinel checks images and videos for signs of face manipulation. It runs locally on CPU or CUDA, draws boxes around detected faces and lets you inspect individual video samples before exporting a JSON report.
 
 ## Run locally
 
-Use Python 3.10 or later in an isolated environment. From the repository root, install the dependencies.
+Use an isolated Python environment. The following commands run from the repository root with Python 3.12.
 
 ```bash
-conda create -n deepfake python=3.10
-conda activate deepfake
+conda create -n sentinel python=3.12
+conda activate sentinel
 python -m pip install -r requirements.txt
-```
-
-**Trained weights are required for meaningful results.** Place a trusted EfficientNetV2-S checkpoint at `models/best_deepfake_model.pth` or train one using the steps below. The repository excludes weights, source media and extracted faces.
-
-```bash
 python app.py
 ```
 
-Open [the web app](http://127.0.0.1:8000) and check [the model status](http://127.0.0.1:8000/api/status). Verify that both `weights_found` and `model_loaded` are true. If the checkpoint is missing, the server can still start with random weights. Disregard any predictions from that session.
+For GPU support, install CUDA builds of PyTorch 2.7.1 and torchvision 0.22.1 before installing the requirements.
 
-## Train a model
+**Scans require a trained checkpoint.** Place a trusted EfficientNetV2-S state dictionary at `models/best_deepfake_model.pth` and restart the server. You can also train one as described below. This repository excludes model weights, training data and face crops. If loading fails, the interface explains the problem and scans remain disabled.
 
-Use labeled videos in `dataset/DFDC_Dataset/Real/` and `dataset/DFDC_Dataset/Fake/`. Run the following commands from the repository root. If you already have face crops in `processed_data/train/real/` and `processed_data/train/fake/`, skip the extraction command.
+Open [the analyzer](http://127.0.0.1:8000) and choose an image or video up to 200 MiB. The interface uses local assets. The server processes one scan at a time and removes its temporary copy after processing. The browser keeps the current preview and a history of summaries in memory until you refresh. Exported reports contain the filename, scores and detection boxes without embedded images.
+
+## How to read a scan
+
+- **Sampling** uses up to 64 frames spread across the video when its frame count is available. The preview plays these samples in sequence. Use the score timeline to jump to a frame or select the peak frame mean. Gray marks indicate samples without faces. If fewer than one in four samples contains a face, a coverage warning appears. This is a review reminder and does not change the model score.
+- **Detection** uses MTCNN. Faces smaller than 30 pixels or with detection scores below 0.85 are skipped. Face numbers refer only to the current frame.
+- **Classification** uses EfficientNetV2-S with 300 × 300 RGB inputs. The manipulation score is the mean of all accepted face scores. A mean of at least 0.5 flags possible manipulation. If no faces qualify, the result is inconclusive and the score is null.
+- **Limitations** include missed brief edits, poor lighting and scores from multiple people averaging together. Treat the result as a reason to review the source. It cannot establish authenticity or identify who made an edit.
+
+## Train and evaluate
+
+Place labeled videos under `dataset/DFDC_Dataset/Real/` and `dataset/DFDC_Dataset/Fake/`. Use distinct video filenames. Back up any existing checkpoint and matching split manifest before training. The first training run may download pretrained backbone weights.
 
 ```bash
-cd src
-python extract_faces.py
-python train.py
-cd ..
+python src/extract_faces.py
+python src/train.py
+python evaluate_model.py
 ```
 
-Training writes the best checkpoint to `models/best_deepfake_model.pth`. Back up any existing checkpoint before training. The separate `src/predict.py` command uses EfficientNet-B4 and requires different weights.
+Skip extraction if you already have `processed_data/train/real/` and `processed_data/train/fake/` populated with crops named `<video>_f<frame>_face<index>.jpg` or `<video>_frame_<frame>.jpg`. Adjust model settings in [src/config.py](src/config.py) and training options in [src/train.py](src/train.py).
 
-## Interpreting results
+The training script holds out 15% of video IDs by default. Crops from the same video stay together. Validation uses deterministic transforms. The best checkpoint is paired with `models/best_deepfake_model.split.json`, which records the validation IDs, a digest of crop paths and the checkpoint checksum. Evaluation checks this file before writing `models/evaluation_results.json`. Legacy checkpoints without a manifest still support inference.
 
-- If no face is found, the app scores the whole image. For a video with no detected faces it returns 0.5 and displays `FAKE`. Treat that video result as inconclusive.
-- Video face IDs follow the detection order within each frame. Different people can share an ID across frames.
-- Training and evaluation use 300 × 300 inputs. The web app uses 224 × 224 inputs. Some interface labels still refer to the older B4 model.
-- `python evaluate_model.py` creates a new split of face crops. Training does not save its split, so evaluation may include training examples. For a reliable estimate on unseen videos, keep all crops from each source video together and reserve separate videos for testing.
+These are validation metrics for model selection. To measure generalization, use an independent test set and keep related originals, edited copies and identities together. The filename grouping cannot infer these relationships or detect changed crop contents under identical names.
+
+## API and checks
+
+The [interactive API docs](http://127.0.0.1:8000/docs) cover `GET /api/status` and `POST /api/analyze`. Send a multipart field named `file`. Video results list detections in `frames` with frame indices and timestamps. The separate desktop viewer, `python src/predict.py --video path/to/video.mp4`, uses Tk and processes every frame until the video ends or you press Q.
+
+Run the tests without a dataset or trained model.
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+```

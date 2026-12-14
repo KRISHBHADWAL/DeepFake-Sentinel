@@ -18,27 +18,18 @@ import time
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, WeightedRandomSampler
 import numpy as np
 from sklearn.metrics import accuracy_score, roc_auc_score
 from tqdm import tqdm
-from dataset import DeepfakeDataset
+from config import IMAGE_SIZE, MODEL_NAME, TRAIN_DIR, WEIGHTS
+from splits import training_sets, save_manifest
 from model import DeepfakeClassifier
 
 # ══════════════════════════════════════════════════════════════════
 # ▼▼▼  CONFIGURATION — CHANGE THESE WHEN SWITCHING DATASETS  ▼▼▼
 # ══════════════════════════════════════════════════════════════════
 
-# --- Data Paths ---
-# Update TRAIN_DIR to point to your processed face crops directory.
-# The directory must contain 'real/' and 'fake/' subdirectories.
-TRAIN_DIR = os.path.join('..', 'processed_data', 'train')
-
-# --- Model Selection ---
-# Change MODEL_NAME to any supported timm model (see list in model.py).
-# When switching models, also adjust IMAGE_SIZE to the model's native resolution.
-MODEL_NAME   = 'tf_efficientnetv2_s'      # ← upgraded from efficientnet_b4
-IMAGE_SIZE   = 300                         # ← 300 for EfficientNetV2-S (vs 224 for B4)
 DROPOUT_RATE = 0.4                         # ← 0.2-0.3 for small data, 0.4-0.6 for large data
 
 # --- Training Hyperparameters ---
@@ -52,7 +43,7 @@ VAL_SPLIT        = 0.15                    # ← Fraction for validation holdout
 NUM_WORKERS      = 2                       # ← 4-8 for faster loading on SSD
 USE_CLASS_WEIGHTS = True                   # ← Enable WeightedRandomSampler for imbalanced data
 FREEZE_EPOCHS    = 0                       # ← Set to 2-3 to freeze backbone first (recommended for large datasets)
-SAVE_PATH        = os.path.join('..', 'models', 'best_deepfake_model.pth')
+SAVE_PATH        = WEIGHTS
 
 # ══════════════════════════════════════════════════════════════════
 # ▲▲▲  END CONFIGURATION  ▲▲▲
@@ -89,7 +80,7 @@ def train_epoch(model, loader, criterion, optimizer, device):
         all_targets.extend(labels.cpu().numpy())
         
     epoch_loss = running_loss / len(loader.dataset)
-    acc = accuracy_score(all_targets, (np.array(all_preds) > 0.5).astype(int))
+    acc = accuracy_score(all_targets, (np.array(all_preds) >= 0.5).astype(int))
     try:
         auc = roc_auc_score(all_targets, all_preds)
     except ValueError:
@@ -118,7 +109,7 @@ def evaluate(model, loader, criterion, device):
             all_targets.extend(labels.cpu().numpy())
             
     epoch_loss = running_loss / len(loader.dataset)
-    acc = accuracy_score(all_targets, (np.array(all_preds) > 0.5).astype(int))
+    acc = accuracy_score(all_targets, (np.array(all_preds) >= 0.5).astype(int))
     try:
         auc = roc_auc_score(all_targets, all_preds)
     except ValueError:
@@ -147,50 +138,17 @@ def main():
         print(f"Expected directory: {os.path.abspath(TRAIN_DIR)}")
         return
         
-    # Setup Full Dataset
-    full_ds = DeepfakeDataset(TRAIN_DIR, is_train=True, image_size=IMAGE_SIZE)
-    
-    if len(full_ds) == 0:
-        print("ERROR: No images found in the dataset directory!")
-        return
-    
-    # Split into train/val
-    val_size   = int(len(full_ds) * VAL_SPLIT)
-    train_size = len(full_ds) - val_size
-    
-    if val_size > 0:
-        train_ds, val_ds = random_split(full_ds, [train_size, val_size])
-        print(f"\n[Split] Train: {train_size}  |  Val: {val_size}")
-        val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS)
-    else:
-        train_ds = full_ds
-        val_loader = None
-        print("\n[Split] No validation split (VAL_SPLIT=0)")
-    
-    # Setup DataLoader (optionally with class-balanced sampling)
+    train_ds, val_ds, manifest = training_sets(TRAIN_DIR, VAL_SPLIT)
+    print(f"[Split] Train: {len(train_ds)}  |  Validation: {len(val_ds)}")
+    sampler = None
     if USE_CLASS_WEIGHTS:
-        from torch.utils.data import WeightedRandomSampler
-        if hasattr(train_ds, 'indices'):
-            train_labels = [full_ds.labels[i] for i in train_ds.indices]
-        else:
-            train_labels = full_ds.labels
-            
-        n_real = train_labels.count(0)
-        n_fake = train_labels.count(1)
-        total = len(train_labels)
-        
-        if n_real > 0 and n_fake > 0:
-            weight_real = total / (2.0 * n_real)
-            weight_fake = total / (2.0 * n_fake)
-            sample_weights = [weight_real if lbl == 0 else weight_fake for lbl in train_labels]
-            sampler = WeightedRandomSampler(sample_weights, num_samples=total, replacement=True)
-            print("[Sampling] Using WeightedRandomSampler for class balance on training split")
-            train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, sampler=sampler, num_workers=NUM_WORKERS)
-        else:
-            train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS)
-    else:
-        train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS)
-    
+        labels = [train_ds.dataset.labels[i] for i in train_ds.indices]
+        counts = np.bincount(labels)
+        sampler = WeightedRandomSampler([1 / counts[label] for label in labels], len(labels))
+    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=sampler is None,
+                              sampler=sampler, num_workers=NUM_WORKERS)
+    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS)
+
     # Initialize Model, Loss, Optimizer
     model = DeepfakeClassifier(
         model_name=MODEL_NAME,
@@ -243,24 +201,19 @@ def main():
         end_time = time.time()
         
         # Validation
-        if val_loader is not None:
-            val_loss, val_acc, val_auc = evaluate(model, val_loader, criterion, device)
-            scheduler.step(val_loss)
-            metric_to_track = val_loss
-            
-            print(f"Epoch {epoch+1}/{EPOCHS} [{phase}] | Time: {end_time - start_time:.1f}s")
-            print(f"  Train → Loss: {train_loss:.4f} | Acc: {train_acc:.4f} | AUC: {train_auc:.4f}")
-            print(f"  Val   → Loss: {val_loss:.4f} | Acc: {val_acc:.4f} | AUC: {val_auc:.4f}")
-        else:
-            scheduler.step(train_loss)
-            metric_to_track = train_loss
-            print(f"Epoch {epoch+1}/{EPOCHS} [{phase}] | Time: {end_time - start_time:.1f}s")
-            print(f"  Train → Loss: {train_loss:.4f} | Acc: {train_acc:.4f} | AUC: {train_auc:.4f}")
+        val_loss, val_acc, val_auc = evaluate(model, val_loader, criterion, device)
+        scheduler.step(val_loss)
+        metric_to_track = val_loss
         
+        print(f"Epoch {epoch+1}/{EPOCHS} [{phase}] | Time: {end_time - start_time:.1f}s")
+        print(f"  Train → Loss: {train_loss:.4f} | Acc: {train_acc:.4f} | AUC: {train_auc:.4f}")
+        print(f"  Val   → Loss: {val_loss:.4f} | Acc: {val_acc:.4f} | AUC: {val_auc:.4f}")
+
         # Save best model
         if metric_to_track < best_metric:
             best_metric = metric_to_track
             torch.save(model.state_dict(), SAVE_PATH)
+            save_manifest(SAVE_PATH, manifest)
             print(f"  ✓ Saved best model to {SAVE_PATH}  (metric: {best_metric:.4f})")
         print()
     

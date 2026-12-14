@@ -17,7 +17,7 @@ import sys
 import json
 import torch
 import numpy as np
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader
 from sklearn.metrics import (
     roc_auc_score,
     accuracy_score,
@@ -30,21 +30,12 @@ from sklearn.metrics import (
 
 # Add src to path so we can import project modules
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
-from dataset import DeepfakeDataset
+from config import IMAGE_SIZE, MODEL_NAME, TRAIN_DIR, WEIGHTS as MODEL_PATH
+from splits import validation_set
 from model import DeepfakeClassifier
 
-# ── Configuration (must match train.py) ──────────────────────────
-TRAIN_DIR    = os.path.join('processed_data', 'train')
-MODEL_PATH   = os.path.join('models', 'best_deepfake_model.pth')
-MODEL_NAME   = 'tf_efficientnetv2_s'
-IMAGE_SIZE   = 300
-DROPOUT_RATE = 0.4
-VAL_SPLIT    = 0.15
-BATCH_SIZE   = 10
-NUM_WORKERS  = 2
-SEED         = 42          # fixed seed for reproducible train/val split
-# ─────────────────────────────────────────────────────────────────
-
+BATCH_SIZE = 10
+NUM_WORKERS = 2
 
 def main():
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
@@ -65,19 +56,10 @@ def main():
         print(f"ERROR: Model weights not found: {os.path.abspath(MODEL_PATH)}")
         return
 
-    # Load full dataset
-    full_ds = DeepfakeDataset(TRAIN_DIR, is_train=False, image_size=IMAGE_SIZE)
-    print(f"Total images: {len(full_ds)}")
-
-    # Reproduce the exact same train/val split used during training
-    # We use a fixed seed to ensure the val set is truly the same holdout
-    generator = torch.Generator().manual_seed(SEED)
-    val_size   = int(len(full_ds) * VAL_SPLIT)
-    train_size = len(full_ds) - val_size
-    _, val_ds  = random_split(full_ds, [train_size, val_size], generator=generator)
-
-    print(f"Validation set: {len(val_ds)} images")
-    print(f"(Train set was: {train_size} images — not evaluated here)\n")
+    try:
+        val_ds = validation_set(TRAIN_DIR, MODEL_PATH)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     val_loader = DataLoader(
         val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS
@@ -88,7 +70,6 @@ def main():
         model_name=MODEL_NAME,
         pretrained=False,
         num_classes=1,
-        dropout_rate=DROPOUT_RATE,
     )
     state_dict = torch.load(MODEL_PATH, map_location=device, weights_only=True)
     model.load_state_dict(state_dict)
@@ -118,7 +99,7 @@ def main():
 
     all_probs   = np.array(all_probs)
     all_targets = np.array(all_targets).astype(int)
-    all_preds   = (all_probs > 0.5).astype(int)
+    all_preds   = (all_probs >= 0.5).astype(int)
 
     # ── Compute Metrics ──────────────────────────────────────────
     auc       = roc_auc_score(all_targets, all_probs)
@@ -169,7 +150,7 @@ def main():
     with open(output_json, 'w') as f:
         json.dump(results, f, indent=2)
     print(f"\nResults saved to: {os.path.abspath(output_json)}")
-    print("Use these numbers in your final report!")
+
 
 
 if __name__ == '__main__':

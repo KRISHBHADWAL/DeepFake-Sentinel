@@ -24,6 +24,7 @@ from facenet_pytorch import MTCNN
 import torch
 import warnings
 from PIL import Image
+from config import IMAGE_SIZE, TRAIN_DIR, ROOT
 
 # Suppress warnings for cleaner output
 warnings.filterwarnings('ignore')
@@ -35,9 +36,7 @@ warnings.filterwarnings('ignore')
 # --- Dataset Paths ---
 # Root directory that contains your video dataset
 # Using relative paths from src/ — points to the DFDC dataset in the project folder
-DATASET_ROOT = os.path.join(
-    "..", "dataset", "DFDC_Dataset"
-)
+DATASET_ROOT = ROOT / "dataset" / "DFDC_Dataset"
 
 # Subdirectories containing Fake and Real videos
 # ★ CHANGE THESE when pointing to a different dataset ★
@@ -45,12 +44,12 @@ FAKE_VIDEOS_DIR = os.path.join(DATASET_ROOT, "Fake")
 REAL_VIDEOS_DIR = os.path.join(DATASET_ROOT, "Real")
 
 # Output directory for extracted face crops
-PROCESSED_DATA_DIR = os.path.join("..", "processed_data", "train")
+PROCESSED_DATA_DIR = TRAIN_DIR
 
 # --- Extraction Parameters ---
 FRAMES_PER_VIDEO = 15             # ← Number of face crops to extract per video
                                    #    Increase to 25-40 for larger/richer datasets
-FACE_IMAGE_SIZE  = 300             # ← Must match IMAGE_SIZE in train.py (300 for tf_efficientnetv2_s)
+FACE_IMAGE_SIZE  = IMAGE_SIZE
 FACE_MARGIN      = 20             # ← Pixel margin around detected face
 KEEP_ALL_FACES   = True           # ← True: extract ALL faces per frame
                                    #    False: only most prominent face

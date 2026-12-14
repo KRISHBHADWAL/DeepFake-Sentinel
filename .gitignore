@@ -1,0 +1,28 @@
+# Dataset and Large Files
+dataset/
+Deep_Fake_Detection_Cropped_Dataset.zip
+Deep_Fake_Detection_(DFD)_Entire_Original_Dataset.zip
+processed_data/
+models/
+static/previews/
+DeepFake_Sentinel_Code.zip
+
+# Python caching and environments
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.env
+.venv/
+venv/
+env/
+deepfake/
+deepfack/
+
+# Tooling and IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# MacOS
+.DS_Store

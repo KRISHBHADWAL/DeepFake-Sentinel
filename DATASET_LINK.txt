@@ -1,0 +1,3 @@
+Dataset: Deep Fake Detection Cropped Dataset (UCI Machine Learning)
+
+https://www.kaggle.com/datasets/ucimachinelearning/deep-fake-detection-cropped-dataset
